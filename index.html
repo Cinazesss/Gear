@@ -1,0 +1,392 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Gear</title>
+    <link rel="Icon" href="img/favicon.png">
+    <link rel="stylesheet" href="style.css">
+</head>
+<body>
+    <img class="logo__main" src="img/logo.png" alt="Gear">
+
+
+    <section id="cmt-widget" lang="en">
+      <h2>Comments <span class="cmt-count"></span></h2>
+      <div class="cmt-list"></div>
+      <p class="cmt-error" role="alert" hidden>Failed to save: changes will disappear after reboot.</p>
+      <div class="cmt-new"></div>
+    </section>
+
+    <style>
+      #cmt-widget {
+        position: fixed; left: 0; right: 0; bottom: 0; z-index: 1000;
+        display: flex; flex-direction: column;
+        box-sizing: border-box; width: 100%; max-width: none; max-height: 100vh; margin: 0; padding: 12px;
+        background: #fff; color: #111; text-align: left; line-height: 1.45;
+        border: 1px solid rgba(128,128,128,.45); border-width: 1px 0 0; border-radius: 0;
+      }
+      #cmt-widget h2 { margin: 0; font-size: 1.1em; }
+      #cmt-widget .cmt-list { flex: 0 1 auto; min-height: 0; max-height: 40vh; overflow-y: auto; margin-bottom: 12px; }
+      #cmt-widget .cmt-new { flex: none; }
+      #cmt-widget * { box-sizing: border-box; }
+      #cmt-widget input, #cmt-widget textarea {
+        display: block; width: 100%; margin: 0 0 8px; padding: 10px;
+        font: inherit; color: inherit; background: transparent;
+        border: 1px solid rgba(128,128,128,.45); border-radius: 8px;
+      }
+      #cmt-widget textarea { height: 64px; resize: none; }
+      #cmt-widget button { font: inherit; cursor: pointer; }
+      #cmt-widget .cmt-send { padding: 8px 18px; border: 0; border-radius: 8px; background: #000000; color: #fff; }
+      #cmt-widget .cmt-link { padding: 4px 0; margin-right: 14px; border: 0; background: none; color: inherit; opacity: .65; font-size: .9em; }
+      #cmt-widget .cmt-link:hover { opacity: 1; text-decoration: underline; }
+      #cmt-widget .cmt-danger { color: #dc2626; opacity: 1; }
+      #cmt-widget .cmt-item { margin-top: 14px; }
+      #cmt-widget .cmt-head { font-size: .85em; opacity: .65; }
+      #cmt-widget .cmt-head b { margin-right: 8px; }
+      #cmt-widget .cmt-text { margin: 4px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+      #cmt-widget .cmt-removed { font-style: italic; opacity: .5; }
+      #cmt-widget .cmt-replies { padding-left: 14px; border-left: 2px solid rgba(128,128,128,.3); }
+      #cmt-widget .cmt-reply-box { margin: 8px 0; }
+      #cmt-widget .cmt-error { color: #dc2626; }
+      #cmt-widget .cmt-media { display: block; width: 100%; max-width: 360px; height: 200px; margin: 6px 0; object-fit: contain; object-position: left; }
+      #cmt-widget .cmt-row { display: flex; flex-wrap: wrap; align-items: center; column-gap: 14px; }
+      #cmt-widget input[type="file"] { display: none; }
+      #cmt-widget .cmt-file { overflow-wrap: anywhere; font-size: .9em; }
+      #cmt-widget .cmt-note { color: #dc2626; font-size: .9em; }
+    </style>
+
+    <script>
+    (function () {
+      "use strict";
+
+      var root = document.getElementById("cmt-widget");
+      var KEY = "cmt:" + location.pathname;   
+      var MAX_INDENT = 4;                     
+      var messages = [];
+      var saveFailed = false;
+      var MAX_MB = 200;                       
+      var mediaNodes = {};                    
+      var MAX_SECONDS = 60;                   
+
+
+      function videoDuration(file) {
+        return new Promise(function (resolve, reject) {
+          var video = document.createElement("video");
+          var url = URL.createObjectURL(file);
+          var timer = setTimeout(function () { finish(NaN); }, 10000);
+          function finish(seconds) {
+            clearTimeout(timer);
+            URL.revokeObjectURL(url);
+            if (isFinite(seconds) && seconds > 0) resolve(seconds); else reject();
+          }
+          video.preload = "metadata";
+          video.onerror = function () { finish(NaN); };
+          video.onloadedmetadata = function () {
+            if (video.duration !== Infinity) { finish(video.duration); return; }
+            video.ondurationchange = function () {
+              if (video.duration !== Infinity) finish(video.duration);
+            };
+            video.currentTime = 1e101;
+          };
+          video.src = url;
+        });
+      }
+
+     
+      var dbPromise;
+      function fileStore(mode, action) {
+        dbPromise = dbPromise || new Promise(function (resolve, reject) {
+          var open = indexedDB.open("cmt-media", 1);
+          open.onupgradeneeded = function () { open.result.createObjectStore("files"); };
+          open.onsuccess = function () { resolve(open.result); };
+          open.onerror = function () { reject(open.error); };
+        });
+        return dbPromise.then(function (db) {
+          return new Promise(function (resolve, reject) {
+            var tx = db.transaction("files", mode);
+            var request = action(tx.objectStore("files"));
+            tx.oncomplete = function () { resolve(request.result); };
+            tx.onabort = function () { reject(tx.error); };
+          });
+        });
+      }
+
+      function mediaElement(msg) {
+        if (mediaNodes[msg.id]) return mediaNodes[msg.id];
+        var isVideo = msg.media === "video";
+        var node = document.createElement(isVideo ? "video" : "img");
+        node.className = "cmt-media";
+        if (isVideo) { node.controls = true; node.playsInline = true; node.preload = "metadata"; }
+        else node.alt = "Attached image";
+
+        function fail() { node.replaceWith(el("div", "cmt-note", "Failed to show file.")); }
+        node.addEventListener("error", fail);
+        fileStore("readonly", function (store) { return store.get(msg.id); }).then(function (file) {
+          if (file) node.src = URL.createObjectURL(file); else fail();
+        }, fail);
+
+        mediaNodes[msg.id] = node;
+        return node;
+      }
+
+
+      function load() {
+        if (saveFailed) return;
+        try {
+          var data = JSON.parse(localStorage.getItem(KEY));
+          if (Array.isArray(data)) messages = data;
+        } catch (e) {}
+      }
+
+      function save() {
+        try {
+          localStorage.setItem(KEY, JSON.stringify(messages));
+          saveFailed = false;
+        } catch (e) {
+          saveFailed = true;
+        }
+        root.querySelector(".cmt-error").hidden = !saveFailed;
+      }
+
+
+      function addMessage(parentId, name, text, file) {
+        var id = Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+        var stored = file
+          ? fileStore("readwrite", function (store) { return store.put(file, id); })
+          : Promise.resolve();
+        return stored.then(function () {
+          insertMessage(id, parentId, name, text, file);
+        });
+      }
+
+      function insertMessage(id, parentId, name, text, file) {
+        load();
+        var parentExists = messages.some(function (m) { return m.id === parentId; });
+        messages.push({
+          id: id,
+          media: file ? file.type.split("/")[0] : null,
+          parent: parentExists ? parentId : null,
+          name: name,
+          text: text,
+          time: Date.now()
+        });
+        save();
+      render();
+      var added = root.querySelector('[data-id="' + id + '"]');
+      added.scrollIntoView({ block: "nearest" });
+    }
+
+    function removeMessage(id) {
+        load();
+        messages.forEach(function (m) {
+          if (m.id !== id) return;
+          if (m.media) {
+            fileStore("readwrite", function (store) { return store.delete(id); }).catch(function () {});
+            if (mediaNodes[id] && mediaNodes[id].src) URL.revokeObjectURL(mediaNodes[id].src);
+            delete mediaNodes[id];
+          }
+          m.deleted = true; m.name = ""; m.text = ""; m.media = null;
+        });
+        var changed = true;
+        while (changed) {
+          changed = false;
+          messages = messages.filter(function (m) {
+            var hasReplies = messages.some(function (r) { return r.parent === m.id; });
+            if (m.deleted && !hasReplies) { changed = true; return false; }
+            return true;
+          });
+        }
+        save();
+        render();
+      }
+
+      function el(tag, className, text) {
+        var node = document.createElement(tag);
+        if (className) node.className = className;
+        if (text) node.textContent = text;
+        return node;
+      }
+
+      function button(label, className, onClick) {
+        var b = el("button", className, label);
+        b.type = "button";
+        b.addEventListener("click", onClick);
+        return b;
+      }
+
+      function makeForm(parentId, onCancel) {
+        var box = el("div");
+        var name = el("input");
+        name.placeholder = "Name (optional)";
+        name.maxLength = 40;
+        name.setAttribute("aria-label", "Name");
+        var text = el("textarea");
+        text.placeholder = parentId ? "Your answer…" : "Your message…";
+        text.maxLength = 2000;
+        text.setAttribute("aria-label", "Message");
+
+        var picker = el("input");
+        picker.type = "file";
+        picker.accept = "image/*,video/*";
+
+        var chosen = el("span", "cmt-file");
+        var note = el("div", "cmt-note");
+        note.setAttribute("role", "alert");
+        var attach = button("foto and video (up to 1 minute)", "cmt-link", function () { picker.click(); });
+        var clear = button("remove file", "cmt-link", function () { resetFile(); note.textContent = ""; });
+        clear.hidden = true;
+
+        var check = 0;
+
+        function resetFile() {
+          check++;
+          send.disabled = false;
+          picker.value = "";
+          chosen.textContent = "";
+          clear.hidden = true;
+        }
+
+        picker.addEventListener("change", function () {
+          var file = picker.files[0];
+          var current = ++check;
+          note.textContent = "";
+          send.disabled = false;
+          if (!file) { resetFile(); return; }
+          if (!/^(image|video)\//.test(file.type) || file.type === "image/svg+xml") {
+            note.textContent = "You can only attach a photo or video.";
+            resetFile();
+          } else if (file.size > MAX_MB * 1024 * 1024) {
+            note.textContent = "File bigger than " + MAX_MB + " МБ.";
+            resetFile();
+          } else {
+            chosen.textContent = file.name;
+            clear.hidden = false;
+            if (file.type.indexOf("video/") !== 0) return;
+
+            send.disabled = true;
+            chosen.textContent = "checking the length of the video";
+            videoDuration(file).then(function (seconds) {
+              if (current !== check) return;
+              if (seconds > MAX_SECONDS + 0.5) {
+                resetFile();
+                note.textContent = "Video bigger than 1 min can't be posted.";
+              } else {
+                chosen.textContent = file.name;
+                send.disabled = false;
+              }
+            }, function () {
+              if (current !== check) return;
+              resetFile();
+              note.textContent = "The length of the video could not be determined. Try MP4 or WebM.";
+            });
+          }
+        });
+
+        var send = button("Send", "cmt-send", submit);
+
+        function submit() {
+          var value = text.value.trim();
+          var file = picker.files[0];
+          if (send.disabled) return;
+          if (!value && !file) { text.focus(); return; }
+          send.disabled = true;
+          note.textContent = "";
+          addMessage(parentId, name.value.trim() || "Anonim", value, file).then(function () {
+            text.value = "";
+            resetFile();
+            send.disabled = false;
+          }, function () {
+            note.textContent = "Failed to save file: maybe the browser is running out of space.";
+            send.disabled = false;
+          });
+        }
+
+        text.addEventListener("keydown", function (e) {
+          if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) submit();
+        });
+
+        var row = el("div", "cmt-row");
+        row.append(send, attach, chosen, clear);
+        if (onCancel) row.append(button("cancel", "cmt-link", onCancel));
+        box.append(name, text, picker, row, note);
+        return box;
+      }
+
+      function renderMessage(msg, depth) {
+        var item = el("div", "cmt-item");
+      item.dataset.id = msg.id;
+
+        if (msg.deleted) {
+          item.append(el("div", "cmt-text cmt-removed", "Сообщение удалено"));
+        } else {
+          var head = el("div", "cmt-head");
+          head.append(
+            el("b", "", msg.name),
+            el("span", "", new Date(msg.time).toLocaleString("ru-RU", { dateStyle: "short", timeStyle: "short" }))
+          );
+
+          var actions = el("div");
+          var replyBox = el("div", "cmt-reply-box");
+
+          var reply = button("Ответить", "cmt-link cmt-reply", function () {
+            if (replyBox.firstChild) { replyBox.textContent = ""; return; }
+            replyBox.append(makeForm(msg.id, function () { replyBox.textContent = ""; }));
+            replyBox.querySelector("textarea").focus();
+          });
+
+          var armed = false;
+          var del = button("Удалить", "cmt-link cmt-delete", function () {
+            if (armed) { removeMessage(msg.id); return; }
+            armed = true;
+            del.textContent = "Delete exactly?";
+            del.classList.add("cmt-danger");
+            setTimeout(function () {
+              armed = false;
+              del.textContent = "Delete";
+              del.classList.remove("cmt-danger");
+            }, 3000);
+          });
+
+          actions.append(reply, del);
+          item.append(head);
+          if (msg.text) item.append(el("div", "cmt-text", msg.text));
+          if (msg.media) item.append(mediaElement(msg));
+          item.append(actions, replyBox);
+        }
+
+        var children = messages.filter(function (m) { return m.parent === msg.id; });
+        if (children.length) {
+          var wrap = el("div", depth < MAX_INDENT ? "cmt-replies" : "");
+          children.forEach(function (child) { wrap.append(renderMessage(child, depth + 1)); });
+          item.append(wrap);
+        }
+        return item;
+      }
+
+      function render() {
+        var list = root.querySelector(".cmt-list");
+        var scroll = list.scrollTop;
+      list.textContent = "";
+        var total = messages.filter(function (m) { return !m.deleted; }).length;
+        root.querySelector(".cmt-count").textContent = total ? "(" + total + ")" : "";
+
+        if (!messages.length) {
+          list.append(el("p", "cmt-removed", "there doesn't any comment, write first."));
+          return;
+        }
+        messages
+          .filter(function (m) { return !m.parent; })
+          .forEach(function (m) { list.append(renderMessage(m, 0)); });
+      list.scrollTop = scroll;
+      }
+
+      root.querySelector(".cmt-new").append(makeForm(null));
+      load();
+      render();
+      var list = root.querySelector(".cmt-list");
+      list.scrollTop = list.scrollHeight;
+    })();
+    </script>
+</body>
+</html>
