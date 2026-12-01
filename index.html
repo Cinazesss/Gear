@@ -10,11 +10,19 @@
 <body>
     <img class="logo__main" src="img/logo.png" alt="Gear">
 
-
+    <!-- Комментарии: начало -->
     <section id="cmt-widget" lang="en">
-      <h2>Comments <span class="cmt-count"></span></h2>
+      <div class="cmt-top">
+        <h2>Comments <span class="cmt-count"></span></h2>
+        <button type="button" class="cmt-link cmt-admin-toggle">Admin login</button>
+      </div>
+      <form class="cmt-admin" hidden>
+        <input type="email" placeholder="Admin email" aria-label="Admin email" autocomplete="username" required>
+        <input type="password" placeholder="Password" aria-label="Password" autocomplete="current-password" required>
+        <button type="submit" class="cmt-send">Log in</button>
+      </form>
       <div class="cmt-list"></div>
-      <p class="cmt-error" role="alert" hidden>Failed to save: changes will disappear after reboot.</p>
+      <p class="cmt-error" role="alert" hidden></p>
       <div class="cmt-new"></div>
     </section>
 
@@ -27,6 +35,10 @@
         border: 1px solid rgba(128,128,128,.45); border-width: 1px 0 0; border-radius: 0;
       }
       #cmt-widget h2 { margin: 0; font-size: 1.1em; }
+      #cmt-widget .cmt-top { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+      #cmt-widget .cmt-top .cmt-link { margin: 0; }
+      #cmt-widget .cmt-admin { margin: 8px 0 0; }
+      #cmt-widget [hidden] { display: none; }
       #cmt-widget .cmt-list { flex: 0 1 auto; min-height: 0; max-height: 40vh; overflow-y: auto; margin-bottom: 12px; }
       #cmt-widget .cmt-new { flex: none; }
       #cmt-widget * { box-sizing: border-box; }
@@ -37,7 +49,7 @@
       }
       #cmt-widget textarea { height: 64px; resize: none; }
       #cmt-widget button { font: inherit; cursor: pointer; }
-      #cmt-widget .cmt-send { padding: 8px 18px; border: 0; border-radius: 8px; background: #000000; color: #fff; }
+      #cmt-widget .cmt-send { padding: 8px 18px; border: 0; border-radius: 8px; background: #222; color: #fff; }
       #cmt-widget .cmt-link { padding: 4px 0; margin-right: 14px; border: 0; background: none; color: inherit; opacity: .65; font-size: .9em; }
       #cmt-widget .cmt-link:hover { opacity: 1; text-decoration: underline; }
       #cmt-widget .cmt-danger { color: #dc2626; opacity: 1; }
@@ -56,20 +68,31 @@
       #cmt-widget .cmt-note { color: #dc2626; font-size: .9em; }
     </style>
 
+    <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
     <script>
     (function () {
       "use strict";
 
+      // ===== ЗАПОЛНИТЕ ЭТИ ДВЕ СТРОКИ (Supabase) =====
+      var SUPABASE_URL = "ВСТАВЬТЕ_PROJECT_URL";        // вида https://xxxx.supabase.co
+      var SUPABASE_KEY = "ВСТАВЬТЕ_PUBLISHABLE_KEY";    // вида sb_publishable_... (НЕ secret!)
+      // =================================================
+
       var root = document.getElementById("cmt-widget");
-      var KEY = "cmt:" + location.pathname;   
-      var MAX_INDENT = 4;                     
+      var BUCKET = "comment-media";
+      var MAX_INDENT = 4;                     // глубже этого уровня отступ не растёт
       var messages = [];
-      var saveFailed = false;
-      var MAX_MB = 200;                       
-      var mediaNodes = {};                    
-      var MAX_SECONDS = 60;                   
+      var db = null, userId = null, isAdmin = false;
+      var shown = "", asked = 0, applied = 0, loadFailed = false;
+      var MAX_MB = 50;                        // предел бесплатного Supabase
+      var EXT = {
+        "image/jpeg": "jpg", "image/png": "png", "image/gif": "gif", "image/webp": "webp",
+        "video/mp4": "mp4", "video/webm": "webm", "video/quicktime": "mov"
+      };
+      var mediaNodes = {};                    // уже загруженные картинки и видео
+      var MAX_SECONDS = 60;                   // наибольшая длина видео
 
-
+      // Узнаёт длину видео в секундах до отправки
       function videoDuration(file) {
         return new Promise(function (resolve, reject) {
           var video = document.createElement("video");
@@ -84,6 +107,7 @@
           video.onerror = function () { finish(NaN); };
           video.onloadedmetadata = function () {
             if (video.duration !== Infinity) { finish(video.duration); return; }
+            // у некоторых записей длина становится известна только после перемотки в конец
             video.ondurationchange = function () {
               if (video.duration !== Infinity) finish(video.duration);
             };
@@ -93,118 +117,115 @@
         });
       }
 
-     
-      var dbPromise;
-      function fileStore(mode, action) {
-        dbPromise = dbPromise || new Promise(function (resolve, reject) {
-          var open = indexedDB.open("cmt-media", 1);
-          open.onupgradeneeded = function () { open.result.createObjectStore("files"); };
-          open.onsuccess = function () { resolve(open.result); };
-          open.onerror = function () { reject(open.error); };
-        });
-        return dbPromise.then(function (db) {
-          return new Promise(function (resolve, reject) {
-            var tx = db.transaction("files", mode);
-            var request = action(tx.objectStore("files"));
-            tx.oncomplete = function () { resolve(request.result); };
-            tx.onabort = function () { reject(tx.error); };
-          });
-        });
-      }
-
       function mediaElement(msg) {
         if (mediaNodes[msg.id]) return mediaNodes[msg.id];
-        var isVideo = msg.media === "video";
+        var isVideo = msg.media_type === "video";
         var node = document.createElement(isVideo ? "video" : "img");
         node.className = "cmt-media";
         if (isVideo) { node.controls = true; node.playsInline = true; node.preload = "metadata"; }
         else node.alt = "Attached image";
-
-        function fail() { node.replaceWith(el("div", "cmt-note", "Failed to show file.")); }
-        node.addEventListener("error", fail);
-        fileStore("readonly", function (store) { return store.get(msg.id); }).then(function (file) {
-          if (file) node.src = URL.createObjectURL(file); else fail();
-        }, fail);
-
+        node.addEventListener("error", function () {
+          node.replaceWith(el("div", "cmt-note", "Could not display the file."));
+        });
+        node.src = db.storage.from(BUCKET).getPublicUrl(msg.media_path).data.publicUrl;
         mediaNodes[msg.id] = node;
         return node;
       }
 
-
-      function load() {
-        if (saveFailed) return;
-        try {
-          var data = JSON.parse(localStorage.getItem(KEY));
-          if (Array.isArray(data)) messages = data;
-        } catch (e) {}
+      // ---------- Общая база (Supabase) ----------
+      function showError(message) {
+        var box = root.querySelector(".cmt-error");
+        box.textContent = message;
+        box.hidden = !message;
       }
 
-      function save() {
-        try {
-          localStorage.setItem(KEY, JSON.stringify(messages));
-          saveFailed = false;
-        } catch (e) {
-          saveFailed = true;
+      function explain(error, fallback) {
+        var detail = (error && error.message) || "";
+        if (/too_many/.test(detail)) return "Too many messages in a row. Please wait a minute.";
+        if (/anonymous/i.test(detail)) return "Anonymous sign-ins are not enabled in Supabase.";
+        return fallback + (detail ? " (" + detail + ")" : "");
+      }
+
+      // Кто сейчас на сайте и админ ли он
+      async function readUser() {
+        var session = (await db.auth.getSession()).data.session;
+        userId = session ? session.user.id : null;
+        isAdmin = userId ? (await db.rpc("is_admin")).data === true : false;
+        root.querySelector(".cmt-admin-toggle").textContent = isAdmin ? "Log out (admin)" : "Admin login";
+      }
+
+      // Анонимный вход происходит только перед первой отправкой
+      async function ensureUser() {
+        var session = (await db.auth.getSession()).data.session;
+        if (session) { userId = session.user.id; return; }
+        var result = await db.auth.signInAnonymously();
+        if (result.error) throw result.error;
+        userId = result.data.user.id;
+      }
+
+      // Не перерисовываем, пока человек пишет ответ или смотрит видео
+      function isBusy() {
+        var writing = Array.prototype.some.call(root.querySelectorAll(".cmt-reply-box"), function (b) { return b.firstChild; });
+        var watching = Array.prototype.some.call(root.querySelectorAll("video"), function (v) { return !v.paused; });
+        return writing || watching;
+      }
+
+      async function refresh(force) {
+        var mine = ++asked;
+        var result = await db.from("comments").select("*").order("created_at", { ascending: false }).limit(200);
+        if (mine < applied) return;           // уже показан более свежий ответ
+        if (result.error) {
+          loadFailed = true;
+          showError(explain(result.error, "Could not load comments."));
+          return;
         }
-        root.querySelector(".cmt-error").hidden = !saveFailed;
-      }
-
-
-      function addMessage(parentId, name, text, file) {
-        var id = Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
-        var stored = file
-          ? fileStore("readwrite", function (store) { return store.put(file, id); })
-          : Promise.resolve();
-        return stored.then(function () {
-          insertMessage(id, parentId, name, text, file);
-        });
-      }
-
-      function insertMessage(id, parentId, name, text, file) {
-        load();
-        var parentExists = messages.some(function (m) { return m.id === parentId; });
-        messages.push({
-          id: id,
-          media: file ? file.type.split("/")[0] : null,
-          parent: parentExists ? parentId : null,
-          name: name,
-          text: text,
-          time: Date.now()
-        });
-        save();
-      render();
-      var added = root.querySelector('[data-id="' + id + '"]');
-      added.scrollIntoView({ block: "nearest" });
-    }
-
-    function removeMessage(id) {
-        load();
-        messages.forEach(function (m) {
-          if (m.id !== id) return;
-          if (m.media) {
-            fileStore("readwrite", function (store) { return store.delete(id); }).catch(function () {});
-            if (mediaNodes[id] && mediaNodes[id].src) URL.revokeObjectURL(mediaNodes[id].src);
-            delete mediaNodes[id];
-          }
-          m.deleted = true; m.name = ""; m.text = ""; m.media = null;
-        });
-        var changed = true;
-        while (changed) {
-          changed = false;
-          messages = messages.filter(function (m) {
-            var hasReplies = messages.some(function (r) { return r.parent === m.id; });
-            if (m.deleted && !hasReplies) { changed = true; return false; }
-            return true;
-          });
-        }
-        save();
+        if (loadFailed) { loadFailed = false; showError(""); }
+        var rows = result.data.slice().reverse();
+        var stamp = JSON.stringify([rows, userId, isAdmin]);
+        if (stamp === shown || (!force && isBusy())) return;
+        applied = mine;
+        shown = stamp;
+        messages = rows;
         render();
       }
 
+      // ---------- Действия ----------
+      async function addMessage(parentId, name, text, file) {
+        await ensureUser();
+        var path = null;
+        if (file) {
+          path = userId + "/" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8) + "." + EXT[file.type];
+          var upload = await db.storage.from(BUCKET).upload(path, file, { contentType: file.type });
+          if (upload.error) throw upload.error;
+        }
+        var result = await db.from("comments").insert({
+          parent_id: parentId,
+          name: name,
+          body: text,
+          media_path: path,
+          media_type: file ? file.type.split("/")[0] : null
+        }).select("id").single();
+        if (result.error) {
+          if (path) await db.storage.from(BUCKET).remove([path]);
+          throw result.error;
+        }
+        return result.data.id;
+      }
+
+      async function removeMessage(id) {
+        showError("");
+        var result = await db.rpc("delete_comment", { comment_id: id });
+        if (result.error) { showError(explain(result.error, "Could not delete.")); return; }
+        if (result.data) await db.storage.from(BUCKET).remove([result.data]);
+        delete mediaNodes[id];
+        await refresh(true);
+      }
+
+      // ---------- Интерфейс ----------
       function el(tag, className, text) {
         var node = document.createElement(tag);
         if (className) node.className = className;
-        if (text) node.textContent = text;
+        if (text) node.textContent = text;   // textContent: чужой HTML и скрипты не выполнятся
         return node;
       }
 
@@ -222,22 +243,22 @@
         name.maxLength = 40;
         name.setAttribute("aria-label", "Name");
         var text = el("textarea");
-        text.placeholder = parentId ? "Your answer…" : "Your message…";
+        text.placeholder = parentId ? "Your reply…" : "Your message…";
         text.maxLength = 2000;
         text.setAttribute("aria-label", "Message");
 
         var picker = el("input");
         picker.type = "file";
-        picker.accept = "image/*,video/*";
+        picker.accept = Object.keys(EXT).join(",");
 
         var chosen = el("span", "cmt-file");
         var note = el("div", "cmt-note");
         note.setAttribute("role", "alert");
-        var attach = button("foto and video (up to 1 minute)", "cmt-link", function () { picker.click(); });
-        var clear = button("remove file", "cmt-link", function () { resetFile(); note.textContent = ""; });
+        var attach = button("📎 Photo or video (up to 1 min)", "cmt-link", function () { picker.click(); });
+        var clear = button("Remove file", "cmt-link", function () { resetFile(); note.textContent = ""; });
         clear.hidden = true;
 
-        var check = 0;
+        var check = 0;   // номер выбранного файла: результат старой проверки не учитываем
 
         function resetFile() {
           check++;
@@ -253,11 +274,11 @@
           note.textContent = "";
           send.disabled = false;
           if (!file) { resetFile(); return; }
-          if (!/^(image|video)\//.test(file.type) || file.type === "image/svg+xml") {
-            note.textContent = "You can only attach a photo or video.";
+          if (!EXT[file.type]) {
+            note.textContent = "You can attach a photo (JPG, PNG, GIF, WebP) or a video (MP4, WebM, MOV).";
             resetFile();
           } else if (file.size > MAX_MB * 1024 * 1024) {
-            note.textContent = "File bigger than " + MAX_MB + " МБ.";
+            note.textContent = "The file is larger than " + MAX_MB + " MB.";
             resetFile();
           } else {
             chosen.textContent = file.name;
@@ -265,12 +286,12 @@
             if (file.type.indexOf("video/") !== 0) return;
 
             send.disabled = true;
-            chosen.textContent = "checking the length of the video";
+            chosen.textContent = "Checking video length…";
             videoDuration(file).then(function (seconds) {
               if (current !== check) return;
-              if (seconds > MAX_SECONDS + 0.5) {
+              if (seconds > MAX_SECONDS + 0.5) {   // запас: «ровно минута» часто чуть длиннее 60 с
                 resetFile();
-                note.textContent = "Video bigger than 1 min can't be posted.";
+                note.textContent = "The video is longer than 1 minute. Trim it and try again.";
               } else {
                 chosen.textContent = file.name;
                 send.disabled = false;
@@ -278,7 +299,7 @@
             }, function () {
               if (current !== check) return;
               resetFile();
-              note.textContent = "The length of the video could not be determined. Try MP4 or WebM.";
+              note.textContent = "Could not read the video length. Try MP4 or WebM.";
             });
           }
         });
@@ -292,13 +313,20 @@
           if (!value && !file) { text.focus(); return; }
           send.disabled = true;
           note.textContent = "";
-          addMessage(parentId, name.value.trim() || "Anonim", value, file).then(function () {
+          send.textContent = "Sending…";
+          showError("");
+          addMessage(parentId, name.value.trim() || "Anonymous", value, file).then(function (id) {
             text.value = "";
             resetFile();
+            send.textContent = "Send";
+            return refresh(true).then(function () {
+              var added = root.querySelector('[data-id="' + id + '"]');
+              if (added) added.scrollIntoView({ block: "nearest" });
+            });
+          }, function (error) {
+            send.textContent = "Send";
             send.disabled = false;
-          }, function () {
-            note.textContent = "Failed to save file: maybe the browser is running out of space.";
-            send.disabled = false;
+            note.textContent = explain(error, "Could not send.");
           });
         }
 
@@ -308,7 +336,7 @@
 
         var row = el("div", "cmt-row");
         row.append(send, attach, chosen, clear);
-        if (onCancel) row.append(button("cancel", "cmt-link", onCancel));
+        if (onCancel) row.append(button("Cancel", "cmt-link", onCancel));
         box.append(name, text, picker, row, note);
         return box;
       }
@@ -318,28 +346,29 @@
       item.dataset.id = msg.id;
 
         if (msg.deleted) {
-          item.append(el("div", "cmt-text cmt-removed", "Сообщение удалено"));
+          item.append(el("div", "cmt-text cmt-removed", "Message deleted"));
         } else {
           var head = el("div", "cmt-head");
           head.append(
-            el("b", "", msg.name),
-            el("span", "", new Date(msg.time).toLocaleString("ru-RU", { dateStyle: "short", timeStyle: "short" }))
+            el("b", "", msg.name || "Anonymous"),
+            el("span", "", new Date(msg.created_at).toLocaleString("en-GB", { dateStyle: "short", timeStyle: "short" }))
           );
 
           var actions = el("div");
           var replyBox = el("div", "cmt-reply-box");
 
-          var reply = button("Ответить", "cmt-link cmt-reply", function () {
+          var reply = button("Reply", "cmt-link cmt-reply", function () {
             if (replyBox.firstChild) { replyBox.textContent = ""; return; }
             replyBox.append(makeForm(msg.id, function () { replyBox.textContent = ""; }));
             replyBox.querySelector("textarea").focus();
           });
 
+          // Удаление в два клика, чтобы не удалить случайно
           var armed = false;
-          var del = button("Удалить", "cmt-link cmt-delete", function () {
+          var del = button("Delete", "cmt-link cmt-delete", function () {
             if (armed) { removeMessage(msg.id); return; }
             armed = true;
-            del.textContent = "Delete exactly?";
+            del.textContent = "Really delete?";
             del.classList.add("cmt-danger");
             setTimeout(function () {
               armed = false;
@@ -348,14 +377,15 @@
             }, 3000);
           });
 
-          actions.append(reply, del);
+          actions.append(reply);
+          if (isAdmin || msg.user_id === userId) actions.append(del);
           item.append(head);
-          if (msg.text) item.append(el("div", "cmt-text", msg.text));
-          if (msg.media) item.append(mediaElement(msg));
+          if (msg.body) item.append(el("div", "cmt-text", msg.body));
+          if (msg.media_path) item.append(mediaElement(msg));
           item.append(actions, replyBox);
         }
 
-        var children = messages.filter(function (m) { return m.parent === msg.id; });
+        var children = messages.filter(function (m) { return m.parent_id === msg.id; });
         if (children.length) {
           var wrap = el("div", depth < MAX_INDENT ? "cmt-replies" : "");
           children.forEach(function (child) { wrap.append(renderMessage(child, depth + 1)); });
@@ -367,26 +397,71 @@
       function render() {
         var list = root.querySelector(".cmt-list");
         var scroll = list.scrollTop;
-      list.textContent = "";
+        var atBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 30;
+        list.textContent = "";
         var total = messages.filter(function (m) { return !m.deleted; }).length;
         root.querySelector(".cmt-count").textContent = total ? "(" + total + ")" : "";
 
         if (!messages.length) {
-          list.append(el("p", "cmt-removed", "there doesn't any comment, write first."));
+          list.append(el("p", "cmt-removed", "No messages yet. Write the first one."));
           return;
         }
+        var known = {};
+        messages.forEach(function (m) { known[m.id] = true; });
         messages
-          .filter(function (m) { return !m.parent; })
+          .filter(function (m) { return !m.parent_id || !known[m.parent_id]; })
           .forEach(function (m) { list.append(renderMessage(m, 0)); });
-      list.scrollTop = scroll;
+        list.scrollTop = atBottom ? list.scrollHeight : scroll;
       }
 
-      root.querySelector(".cmt-new").append(makeForm(null));
-      load();
-      render();
-      var list = root.querySelector(".cmt-list");
-      list.scrollTop = list.scrollHeight;
+      // ---------- Вход администратора ----------
+      var adminForm = root.querySelector(".cmt-admin");
+      root.querySelector(".cmt-admin-toggle").addEventListener("click", async function () {
+        if (!db) return;
+        if (!isAdmin) { adminForm.hidden = !adminForm.hidden; return; }
+        await db.auth.signOut();
+        await readUser();
+        await refresh(true);
+      });
+      adminForm.addEventListener("submit", async function (e) {
+        e.preventDefault();
+        showError("");
+        var result = await db.auth.signInWithPassword({
+          email: adminForm.querySelector('[type="email"]').value,
+          password: adminForm.querySelector('[type="password"]').value
+        });
+        if (result.error) { showError(explain(result.error, "Could not log in.")); return; }
+        adminForm.reset();
+        adminForm.hidden = true;
+        await readUser();
+        if (!isAdmin) showError("Logged in, but this account is not marked as admin.");
+        await refresh(true);
+      });
+
+      // ---------- Запуск ----------
+      async function start() {
+        if (SUPABASE_URL.indexOf("https://") !== 0 || SUPABASE_KEY.indexOf("ВСТАВЬТЕ") === 0) {
+          showError("Comments are not set up yet: fill in SUPABASE_URL and SUPABASE_KEY in index.html.");
+          return;
+        }
+        if (SUPABASE_KEY.indexOf("sb_secret_") === 0) {
+          showError("This is a secret key! Remove it from the site and use the publishable key.");
+          return;
+        }
+        if (!window.supabase) { showError("The Supabase library did not load. Refresh the page."); return; }
+
+        db = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+        root.querySelector(".cmt-new").append(makeForm(null));
+        await readUser();
+        await refresh(true);
+
+        // новые сообщения с других устройств
+        setInterval(function () { if (!document.hidden) refresh(false); }, 15000);
+        document.addEventListener("visibilitychange", function () { if (!document.hidden) refresh(false); });
+      }
+      start();
     })();
     </script>
+    <!-- Комментарии: конец -->
 </body>
 </html>
